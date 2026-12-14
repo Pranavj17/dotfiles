@@ -15,6 +15,8 @@ alias shelltest='bash ~/.config/shell-tests/run.sh'
 
 # `memory` — jump to the memory project and launch Claude Code (skips permission prompts)
 alias memory='cd /Users/pranav.j/Documents/memory && claude --dangerously-skip-permissions'
+# Claude Code in the memory repo, sandboxed by nono (profile: ~/.config/nono/profiles/claude-scripbox.json)
+alias cmemory='cd "$HOME/Documents/memory" && nono run --allow-cwd --profile claude-scripbox -- claude'
 
 # `r-vpn` — connect/disconnect the DevOps SSL VPN via Tunnelblick. Usage: r-vpn [up|down|status]
 alias r-vpn='~/.vpn_connect'
