@@ -6,32 +6,36 @@ fail=0
 ok()  { printf '  ok  %s\n' "$1"; }
 bad() { printf 'FAIL  %s\n' "$1"; fail=1; }
 
-echo "== flake check =="
-( cd "$(dirname "$0")/.." && nix flake check --no-build 2>/dev/null ) && ok "nix flake check" || bad "nix flake check"
+if [ -z "${SKIP_FLAKE_CHECK:-}" ]; then
+  echo "== flake check =="
+  ( cd "$(dirname "$0")/.." && nix flake check --no-build 2>/dev/null ) && ok "nix flake check" || bad "nix flake check"
+fi
 
 # More blocks appended in later tasks (shelltest, starship prompt, har-extract, etc.)
 
 echo "== ~/.local/bin scripts =="
-for s in har-extract claude-export-split elixir-version-cached; do
+for s in har-extract elixir-version-cached; do
   [ -L "$HOME/.local/bin/$s" ] && [ -x "$HOME/.local/bin/$s" ] && ok "$s symlink+exec" || bad "$s symlink+exec"
 done
 
-echo "== shelltest (statusline + secret helper) =="
-bash "$HOME/.config/shell-tests/run.sh" >/dev/null && ok "shelltest 28/28" || bad "shelltest 28/28"
+echo "== shelltest (secret helper) =="
+bash "$HOME/.config/shell-tests/run.sh" >/dev/null && ok "shelltest" || bad "shelltest"
 
 echo "== starship prompt renders =="
 ( cd "$HOME" && starship prompt --terminal-width=120 >/dev/null ) && ok "starship prompt" || bad "starship prompt"
 
-echo "== claude config files symlinked =="
-for f in settings.json keybindings.json statusline-command.sh statusline/test.sh; do
-  [ -L "$HOME/.claude/$f" ] && ok ".claude/$f" || bad ".claude/$f"
-done
-
-echo "== claude-bot daemon =="
-if launchctl print "gui/$UID/com.claude-bot.daemon" 2>/dev/null | grep -qE 'state\s*=\s*running'; then
-  ok "claude-bot launchd running"
+echo "== Claude cleanup =="
+# settings.json is now Claude Code's own file; only a leftover dotfiles symlink is stale.
+if [ -L "$HOME/.claude/settings.json" ]; then
+  bad "stale symlink: $HOME/.claude/settings.json"
 else
-  bad "claude-bot launchd NOT running"
+  ok "not a dotfiles symlink: $HOME/.claude/settings.json"
+fi
+plist="$HOME/Library/LaunchAgents/com.claude-bot.daemon.plist"
+if [ -e "$plist" ] || [ -L "$plist" ]; then
+  bad "stale artifact: $plist"
+else
+  ok "absent: $plist"
 fi
 
 echo
