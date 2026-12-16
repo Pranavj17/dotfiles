@@ -4,17 +4,33 @@ export PATH="/opt/homebrew/bin:$PATH"
 # Personal scripts (e.g. har-extract)
 export PATH="$HOME/.local/bin:$PATH"
 
+# Open Grok CLI
+export PATH="$HOME/.opengrok/bin:$PATH"
+
 # Run all shell-tooling regression tests (statusline + secret helper)
 alias shelltest='bash ~/.config/shell-tests/run.sh'
 
 # autojump — `j <partial-dir-name>` jumps to frequently-used directories
 [ -f /opt/homebrew/etc/profile.d/autojump.sh ] && . /opt/homebrew/etc/profile.d/autojump.sh
 
-# direnv — auto-loads .envrc per directory
-eval "$(direnv hook zsh)"
+# direnv is enabled declaratively via `programs.direnv` in home/shell.nix,
+# which injects `eval "$(...direnv hook zsh)"` pointing at the Nix store path.
+# Do NOT add a manual `eval "$(direnv hook zsh)"` here — that resolves
+# `direnv` via PATH, which finds /opt/homebrew/bin/direnv first and would
+# shadow the Nix build.
 
-# `memory` — jump to the memory project and launch Claude Code (skips permission prompts)
-alias memory='cd /Users/pranav.j/Documents/memory && claude --dangerously-skip-permissions'
+# `memory` — jump to the memory project and launch Open Grok with an explicit cwd.
+# Sandboxed by nono (profile: ~/.config/nono/profiles/opengrok.json)
+alias memory='cd "$HOME/Documents/memory" && nono run --allow-cwd --log-file "$HOME/.local/state/nono/memory.log" --profile opengrok -- open-grok --cwd "$HOME/Documents/memory"'
+# `opengrok set deepseek flash` — switch Open Grok to the newest match on OpenRouter; anything else goes to open-grok
+opengrok() {
+  if [[ "${1:-}" == set ]]; then
+    shift
+    "$HOME/dotfiles/files/bin/opengrok-set" "$@"
+  else
+    open-grok "$@"
+  fi
+}
 
 # `r-vpn` — connect/disconnect the DevOps SSL VPN via Tunnelblick. Usage: r-vpn [up|down|status]
 alias r-vpn='~/.vpn_connect'

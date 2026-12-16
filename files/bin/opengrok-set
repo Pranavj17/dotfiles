@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""Point Open Grok at the newest version of a model on OpenRouter.
+
+  opengrok set deepseek flash                  newest DeepSeek Flash, with the saved key
+  opengrok set deepseek flash sk-or-v1-...     same, with this key
+  opengrok set --key deepseek flash            same, asking for a new key
+
+The first word is the OpenRouter vendor, the rest must appear in the model id. The
+newest match comes from OpenRouter's model list. In ~/.opengrok/config.toml this:
+  - adds or replaces [model.<words>-byok] and makes it the default model
+  - removes Claude models that don't go through OpenRouter (subscription proxy, direct API)
+  - asks before removing any other model that doesn't go through OpenRouter
+The model is tried with one small request first, and the old config is backed up.
+"""
+import argparse, copy, getpass, json, os, re, sys, tempfile, time, tomllib
+import urllib.error, urllib.request
+from pathlib import Path
+
+BASE_URL = "https://openrouter.ai/api/v1"
+MAX_TOKENS = 131072
+KEY = re.compile(r"sk-or-[\w-]{20,}")
+HEADER = re.compile(r"^\s*\[\[?[^\[\]]+\]\]?\s*(#.*)?$")
+MODEL_HEADER = re.compile(r"""^\s*\[\s*model\s*\.\s*(?:"([^"]+)"|'([^']+)'|([\w-]+))\s*[.\]]""")
+
+
+def status(text=""):
+    """Show a progress line that the next one, or the result, replaces."""
+    if sys.stderr.isatty():
+        print(f"\r\033[K{text}", end="", file=sys.stderr, flush=True)
+
+
+def log(line):
+    """Print a dimmed detail line above the result."""
+    status()
+    print(f"\033[2m{line}\033[0m" if sys.stdout.isatty() else line, flush=True)
+
+
+def log_call(path, result, started):
+    log(f"  → {BASE_URL.removeprefix('https://')}{path}  {result}  {time.monotonic() - started:.1f}s")
+
+
+def fail(text):
+    status()
+    sys.exit(f"✗ {text}\n  Nothing was changed.")
+
+
+def is_openrouter(entry):
+    return "openrouter.ai" in entry.get("base_url", "") or entry.get("provider") == "openrouter"
+
+
+def is_claude(name, entry):
+    text = " ".join([name, str(entry.get("model", "")), str(entry.get("name", ""))]).lower()
+    return "claude" in text or "anthropic" in text
+
+
+def split_sections(text):
+    """[(model name or None, [lines])]. Comments above a header stay with that header."""
+    sections = [(None, [])]
+    for line in text.splitlines(keepends=True):
+        if HEADER.match(line):
+            above = sections[-1][1]
+            i = len(above)
+            while i and above[i - 1].lstrip().startswith("#"):
+                i -= 1
+            m = MODEL_HEADER.match(line)
+            sections.append((next(filter(None, m.groups())) if m else None, above[i:]))
+            del above[i:]
+        sections[-1][1].append(line)
+    return sections
+
+
+def set_default(text, name):
+    """Set default in [models]."""
+    line = f'default = "{name}"\n'
+    lines = text.splitlines(keepends=True)
+    start = next((i for i, l in enumerate(lines) if re.match(r"^\s*\[\s*models\s*\]", l)), None)
+    if start is None:
+        return text + "\n[models]\n" + line
+    for i in range(start + 1, len(lines)):
+        if HEADER.match(lines[i]):
+            break
+        if re.match(r"^\s*default\s*=", lines[i]):
+            lines[i] = line
+            return "".join(lines)
+    if not lines[start].endswith("\n"):
+        lines[start] += "\n"
+    lines.insert(start + 1, line)
+    return "".join(lines)
+
+
+def edit(text, name, entry, remove):
+    """Return the new config text, checked against what it should parse to."""
+    want = copy.deepcopy(tomllib.loads(text))
+    models = want.setdefault("model", {})
+    for n in remove:
+        del models[n]
+    models.update(tomllib.loads(entry)["model"])
+    want.setdefault("models", {})["default"] = name
+
+    drop = set(remove) | {name}
+    kept = "".join(l for n, lines in split_sections(text) if n not in drop for l in lines)
+    new = set_default((kept.rstrip("\n") + "\n\n" if kept.strip() else "") + entry, name)
+    try:
+        ok = tomllib.loads(new) == want
+    except tomllib.TOMLDecodeError:
+        ok = False
+    if not ok:
+        fail("Could not edit config.toml safely.")
+    return new
+
+
+def call(path, key, body=None):
+    """Return (JSON reply, None), or (None, (code, message)) when OpenRouter says no."""
+    request = urllib.request.Request(
+        BASE_URL + path, data=json.dumps(body).encode() if body else None,
+        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=120) as response:
+            reply = json.load(response)
+    except urllib.error.HTTPError as e:
+        text = e.read().decode(errors="replace")
+        try:
+            text = json.loads(text)["error"]["message"]
+        except (ValueError, KeyError, TypeError):
+            pass
+        return None, (e.code, text[:300])
+    except OSError as e:
+        fail(f"Could not connect to OpenRouter: {getattr(e, 'reason', e)}")
+    if reply.get("error"):
+        return None, (reply["error"].get("code"), reply["error"].get("message"))
+    return reply, None
+
+
+def refuse(error):
+    if error[0] == 401:
+        fail("OpenRouter didn't accept this key. Add --key to enter a new one.")
+    fail(f"OpenRouter said: {error[1]} ({error[0]})")
+
+
+def find_models(words, key):
+    """Tool-capable text models matching the words, newest first."""
+    started = time.monotonic()
+    reply, error = call("/models", key)
+    if error:
+        log_call("/models", f"error {error[0]}", started)
+        refuse(error)
+    log("  ✓ Connected to OpenRouter")
+    vendor, rest = words[0], words[1:]
+    found = [m for m in reply["data"]
+             if m["id"].startswith(vendor + "/") and ":" not in m["id"]  # skip :free, :batch...
+             and all(w in m["id"].split("/", 1)[1] for w in rest)
+             and "tools" in (m.get("supported_parameters") or [])
+             and "text" in ((m.get("architecture") or {}).get("output_modalities") or ["text"])]
+    found.sort(key=lambda m: m.get("created") or 0, reverse=True)
+    result = f"{len(found)} match{'' if len(found) == 1 else 'es'} for \"{' '.join(words)}\""
+    if found:
+        result += f", newest {found[0]['id']}"
+        if found[0].get("created"):
+            result += time.strftime(" (%d %b %Y)", time.gmtime(found[0]["created"]))
+    log_call("/models", result, started)
+    return found
+
+
+def settings(model):
+    """The [model.*] values for one entry of OpenRouter's model list."""
+    # Open Grok supports OpenRouter through Chat Completions only. Without provider it
+    # treats the model as xAI.
+    values = {"model": model["id"], "base_url": BASE_URL,
+              "name": f"{model.get('name') or model['id']} (OpenRouter)",
+              "provider": "openrouter", "api_backend": "chat_completions"}
+    if model.get("context_length"):
+        values["context_window"] = model["context_length"]
+    limit = (model.get("top_provider") or {}).get("max_completion_tokens")
+    values["max_completion_tokens"] = min(limit or MAX_TOKENS, MAX_TOKENS)
+    reasoning = model.get("reasoning") or {}
+    if "supported_efforts" in reasoning:  # null means every effort
+        efforts = reasoning["supported_efforts"]
+        if efforts is None or efforts:
+            values["supports_reasoning_effort"] = True
+        if efforts is None or "high" in efforts:
+            values["reasoning_effort"] = "high"
+    return values
+
+
+def pick_model(words, key):
+    """Return (settings, label) of the newest model that answers with this key."""
+    status("Connecting to OpenRouter…")
+    found = find_models(words, key)
+    if not found:
+        fail(f"OpenRouter has no model matching: {' '.join(words)}")
+    skipped = []
+    for model in found[:3]:
+        values = settings(model)
+        label = (model.get("name") or model["id"]).split(": ", 1)[-1]
+        status(f"Testing {label}…")
+        body = {"model": values["model"], "messages": [{"role": "user", "content": "Reply with OK"}],
+                "max_tokens": values["max_completion_tokens"]}
+        if "reasoning_effort" in values:
+            body["reasoning"] = {"effort": values["reasoning_effort"]}
+        started = time.monotonic()
+        _, error = call("/chat/completions", key, body)
+        log_call("/chat/completions", f"{model['id']} {f'error {error[0]}' if error else f'replied, key …{key[-4:]} works'}", started)
+        if not error:
+            if skipped:
+                label += f" ({', '.join(skipped)} isn't available yet)"
+            return values, label
+        if error[0] not in (400, 404):
+            refuse(error)
+        skipped.append(label)
+    fail(f"None of these are available: {', '.join(skipped)}")
+
+
+def write_private(path, text):
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".tmp.")  # created as 0600
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("words", nargs="+", help="vendor and words from the model id, optionally followed by a key")
+    p.add_argument("--key", action="store_true", help="ask for a new key instead of using the saved one")
+    args = p.parse_args()
+
+    key = args.words.pop() if args.words[-1].startswith("sk-") else None
+    words = [w.lower() for w in args.words]
+    if len(words) < 2:
+        p.error("name a vendor and a model, for example: deepseek flash")
+    name = re.sub(r"[^a-z0-9]+", "-", "-".join(words)).strip("-") + "-byok"
+
+    home = Path(os.environ.get("OPENGROK_HOME", Path.home() / ".opengrok"))
+    if not home.is_dir():
+        fail(f"No Open Grok folder at {home}")
+    config = (home / "config.toml").resolve()
+    old = config.read_text() if config.exists() else ""
+    try:
+        models = tomllib.loads(old).get("model", {})
+    except tomllib.TOMLDecodeError as e:
+        fail(f"{config} is not valid TOML: {e}")
+
+    saved = models.get(name, {})
+    if not key and not args.key and is_openrouter(saved):
+        key = saved.get("api_key")
+    key = (key or getpass.getpass("OpenRouter key: ")).strip()
+    if not KEY.fullmatch(key):
+        fail("That isn't an OpenRouter key. It should start with sk-or-")
+    values, label = pick_model(words, key)
+    values["api_key"] = key
+    status()
+    entry = f"[model.{name}]\n" + "".join(
+        f"{k} = {json.dumps(v, ensure_ascii=False)}\n" for k, v in values.items())
+
+    others = [n for n, e in models.items() if n != name and not is_openrouter(e)]
+    remove = [n for n in others if is_claude(n, models[n])]
+    rest = [n for n in others if n not in remove]
+    if rest:
+        if input(f"Also remove {', '.join(rest)} (not on OpenRouter)? [y/N] ").strip().lower() in ("y", "yes"):
+            remove += rest
+
+    new = edit(old, name, entry, remove)
+    if tomllib.loads(new) == tomllib.loads(old):
+        print(f"✓ Grok is already on {label}")
+        return
+    if old:
+        write_private(config.with_name(f"config.toml.bak.{time.strftime('%Y%m%d%H%M%S')}-pre-set"), old)
+    write_private(config, new)
+    print(f"✓ Grok now uses {label}")
+    if remove:
+        print(f"  Removed {', '.join(remove)}")
+    for i, line in enumerate(new.splitlines(), 1):
+        if any(re.search(rf"[\"']{re.escape(n)}[\"']", line) for n in remove):
+            print(f"  ! config.toml line {i} still uses a removed model: {line.strip()}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyboardInterrupt, EOFError):
+        status()
+        sys.exit("Cancelled. Nothing was changed.")

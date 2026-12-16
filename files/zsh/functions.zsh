@@ -4,6 +4,9 @@ export PATH="/opt/homebrew/bin:$PATH"
 # Personal scripts (e.g. har-extract)
 export PATH="$HOME/.local/bin:$PATH"
 
+# Open Grok CLI
+export PATH="$HOME/.opengrok/bin:$PATH"
+
 # bun's global bin (where `bun install -g <pkg>` puts binaries — e.g. claude)
 export PATH="$HOME/.bun/bin:$PATH"
 
@@ -13,10 +16,20 @@ alias shelltest='bash ~/.config/shell-tests/run.sh'
 # autojump — `j <partial-dir-name>` jumps to frequently-used directories
 [ -f /opt/homebrew/etc/profile.d/autojump.sh ] && . /opt/homebrew/etc/profile.d/autojump.sh
 
-# `memory` — jump to the memory project and launch Claude Code (skips permission prompts)
-alias memory='cd /Users/pranav.j/Documents/memory && claude --dangerously-skip-permissions'
+# `memory` — jump to the memory project and launch Open Grok with an explicit cwd.
+# Sandboxed by nono (profile: ~/.config/nono/profiles/opengrok.json)
+alias memory='cd "$HOME/Documents/memory" && nono run --allow-cwd --log-file "$HOME/.local/state/nono/memory.log" --profile opengrok -- open-grok --cwd "$HOME/Documents/memory"'
 # Claude Code in the memory repo, sandboxed by nono (profile: ~/.config/nono/profiles/claude-scripbox.json)
-alias cmemory='cd "$HOME/Documents/memory" && nono run --allow-cwd --profile claude-scripbox -- claude'
+alias cmemory='cd "$HOME/Documents/memory" && nono run --allow-cwd --log-file "$HOME/.local/state/nono/cmemory.log" --profile claude-scripbox -- claude'
+# `opengrok set deepseek flash` — switch Open Grok to the newest match on OpenRouter; anything else goes to open-grok
+opengrok() {
+  if [[ "${1:-}" == set ]]; then
+    shift
+    "$HOME/dotfiles/files/bin/opengrok-set" "$@"
+  else
+    open-grok "$@"
+  fi
+}
 
 # `r-vpn` — connect/disconnect the DevOps SSL VPN via Tunnelblick. Usage: r-vpn [up|down|status]
 alias r-vpn='~/.vpn_connect'
@@ -173,40 +186,3 @@ seed-helixa-secrets() {
 # `$(starship prompt --right …)` string. Re-asserting it here is idempotent
 # and guarantees command-substitution in PROMPT/RPROMPT always expands.
 setopt PROMPT_SUBST
-
-# ── Claude Code model proxy (routes by model: DeepSeek->OpenRouter, Claude->Anthropic) ──
-# proxy     -> check status
-# proxy-up  -> start/restart via launchctl
-# proxy-down -> stop the proxy
-proxy() {
-  local raw=$(launchctl list com.claude.model-proxy 2>/dev/null)
-  local pid=$(echo "$raw" | sed -n 's/.*"PID"[[:space:]]*=[[:space:]]*\([0-9]\+\).*/\1/p')
-  if [[ -n "$pid" ]]; then
-    echo "Model proxy running (PID $pid)"
-    nc -z 127.0.0.1 9099 &>/dev/null && echo "  port 9099: open" || echo "  port 9099: closed"
-  else
-    echo "Model proxy NOT running"
-    echo "  Run: proxy-up"
-  fi
-}
-proxy-up() {
-  launchctl kickstart -kp "gui/$(id -u)/com.claude.model-proxy" 2>/dev/null \
-    || launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.claude.model-proxy.plist" 2>/dev/null
-  sleep 1
-  proxy
-}
-proxy-down() {
-  launchctl bootout "gui/$(id -u)/com.claude.model-proxy" 2>/dev/null && echo "Proxy stopped" || echo "Not running"
-}
-
-# Direct-mode fallbacks (bypass proxy, restart Claude Code needed)
-ds() {
-  ln -sf settings.deepseek.json "$HOME/.claude/settings.json" \
-    && echo "Switched to DeepSeek (OpenRouter direct) -- restart Claude Code" \
-    || echo "Failed"
-}
-cc() {
-  ln -sf settings.claude.json "$HOME/.claude/settings.json" \
-    && echo "Switched to Claude native -- restart Claude Code" \
-    || echo "Failed"
-}
